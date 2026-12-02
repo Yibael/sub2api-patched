@@ -1,0 +1,321 @@
+From 309e98cb82afecc5bfb45fd20f9d7cbd54a4fb9d Mon Sep 17 00:00:00 2001
+From: Guoyibin <guoyibin@meideng.net>
+Date: Wed, 2 Dec 2026 18:23:50 +0800
+Subject: [PATCH] fix(images): stop keeping extra copies of multipart uploads
+ during generation
+
+An /images/edits request kept three copies of its uploads alive for the whole
+upstream call: the request body, a copy of every image part made while
+parsing, and a re-encoded form built only to rewrite the model field. Only
+the first is charged to the request body memory budget, so a burst of edit
+requests could push the gateway well past GOMEMLIMIT.
+
+- Parsed uploads now borrow the request body instead of copying it. A part
+  whose bytes do not appear verbatim (e.g. quoted-printable) keeps its copy.
+- The API key path forwards the original body when every model field already
+  equals the upstream model; JSON bodies are left untouched in the same case.
+
+For a 2.77 MB two-image edit, heap retained after parse and rewrite drops
+from 6.98 MB to 0.01 MB.
+---
+ backend/internal/service/openai_images.go     |  73 ++++++++
+ .../openai_images_multipart_copy_test.go      | 172 ++++++++++++++++++
+ 2 files changed, 245 insertions(+)
+ create mode 100644 backend/internal/service/openai_images_multipart_copy_test.go
+
+diff --git a/backend/internal/service/openai_images.go b/backend/internal/service/openai_images.go
+index 327aed6e5..81d86e924 100644
+--- a/backend/internal/service/openai_images.go
++++ b/backend/internal/service/openai_images.go
+@@ -387,6 +387,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
+ 	}
+ 
+ 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
++	borrowFrom := 0
+ 	for {
+ 		part, err := reader.NextPart()
+ 		if err == io.EOF {
+@@ -414,6 +415,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
+ 
+ 		fileName := strings.TrimSpace(part.FileName())
+ 		if fileName != "" {
++			data = borrowMultipartPartBytes(body, &borrowFrom, data)
+ 			partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
+ 			if (name == "mask" || name == "markup") && len(data) > 0 {
+ 				width, height := parseOpenAIImageDimensions(part.Header)
+@@ -955,6 +957,25 @@ func buildOpenAIImagesURL(base string, endpoint string) string {
+ 	return buildOpenAIEndpointURL(base, endpoint)
+ }
+ 
++// borrowMultipartPartBytes returns the slice of body holding the same bytes as
++// data, so a parsed upload shares the request body instead of keeping a second
++// full copy alive while the upstream call runs. Parts are searched in order
++// starting at *from. A part whose bytes do not appear verbatim (for example a
++// quoted-printable part decoded by multipart.Reader) keeps its own copy.
++func borrowMultipartPartBytes(body []byte, from *int, data []byte) []byte {
++	if len(data) == 0 || *from < 0 || *from >= len(body) {
++		return data
++	}
++	idx := bytes.Index(body[*from:], data)
++	if idx < 0 {
++		return data
++	}
++	start := *from + idx
++	end := start + len(data)
++	*from = end
++	return body[start:end:end]
++}
++
+ func rewriteOpenAIImagesModel(body []byte, contentType string, model string) ([]byte, string, error) {
+ 	model = strings.TrimSpace(model)
+ 	if model == "" {
+@@ -962,9 +983,18 @@ func rewriteOpenAIImagesModel(body []byte, contentType string, model string) ([]
+ 	}
+ 	mediaType, _, err := mime.ParseMediaType(contentType)
+ 	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
++		// Rebuilding the form copies every uploaded image. When the client
++		// already sent exactly this model there is nothing to change, so forward
++		// the original body and avoid holding a second copy during generation.
++		if multipartModelFieldsEqual(body, contentType, model) {
++			return body, contentType, nil
++		}
+ 		rewrittenBody, rewrittenType, rewriteErr := rewriteOpenAIImagesMultipartModel(body, contentType, model)
+ 		return rewrittenBody, rewrittenType, rewriteErr
+ 	}
++	if current := gjson.GetBytes(body, "model"); current.Type == gjson.String && current.Str == model {
++		return body, contentType, nil
++	}
+ 	rewritten, err := sjson.SetBytes(body, "model", model)
+ 	if err != nil {
+ 		return nil, "", fmt.Errorf("rewrite image request model: %w", err)
+@@ -972,6 +1002,49 @@ func rewriteOpenAIImagesModel(body []byte, contentType string, model string) ([]
+ 	return rewritten, contentType, nil
+ }
+ 
++// multipartModelFieldsEqual reports whether the form has at least one plain
++// "model" field and every such field is exactly model. File parts are skipped
++// without being buffered. Any parse problem returns false so the caller falls
++// back to the full rewrite, which reports the error as before.
++func multipartModelFieldsEqual(body []byte, contentType string, model string) bool {
++	_, params, err := mime.ParseMediaType(contentType)
++	if err != nil {
++		return false
++	}
++	boundary := strings.TrimSpace(params["boundary"])
++	if boundary == "" {
++		return false
++	}
++	reader := multipart.NewReader(bytes.NewReader(body), boundary)
++	found := false
++	for {
++		part, err := reader.NextPart()
++		if err == io.EOF {
++			return found
++		}
++		if err != nil {
++			return false
++		}
++		if strings.TrimSpace(part.FormName()) != "model" || part.FileName() != "" {
++			_, err = io.Copy(io.Discard, part)
++			_ = part.Close()
++			if err != nil {
++				return false
++			}
++			continue
++		}
++		value, err := io.ReadAll(io.LimitReader(part, int64(len(model))+1))
++		if err == nil {
++			_, err = io.Copy(io.Discard, part)
++		}
++		_ = part.Close()
++		if err != nil || string(value) != model {
++			return false
++		}
++		found = true
++	}
++}
++
+ func rewriteOpenAIImagesMultipartModel(body []byte, contentType string, model string) ([]byte, string, error) {
+ 	_, params, err := mime.ParseMediaType(contentType)
+ 	if err != nil {
+diff --git a/backend/internal/service/openai_images_multipart_copy_test.go b/backend/internal/service/openai_images_multipart_copy_test.go
+new file mode 100644
+index 000000000..0329f0309
+--- /dev/null
++++ b/backend/internal/service/openai_images_multipart_copy_test.go
+@@ -0,0 +1,172 @@
++package service
++
++import (
++	"bytes"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"net/textproto"
++	"testing"
++	"unsafe"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func buildImagesEditMultipart(t *testing.T, models []string, images map[string][]byte) ([]byte, string) {
++	t.Helper()
++	var body bytes.Buffer
++	writer := multipart.NewWriter(&body)
++	for _, model := range models {
++		require.NoError(t, writer.WriteField("model", model))
++	}
++	require.NoError(t, writer.WriteField("prompt", "swap the jacket"))
++	for _, name := range []string{"image[]", "mask"} {
++		data, ok := images[name]
++		if !ok {
++			continue
++		}
++		part, err := writer.CreateFormFile(name, name+".png")
++		require.NoError(t, err)
++		_, err = part.Write(data)
++		require.NoError(t, err)
++	}
++	require.NoError(t, writer.Close())
++	return body.Bytes(), writer.FormDataContentType()
++}
++
++func parseImagesEditForTest(t *testing.T, body []byte, contentType string) *OpenAIImagesRequest {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body))
++	req.Header.Set("Content-Type", contentType)
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Request = req
++	parsed, err := (&OpenAIGatewayService{}).ParseOpenAIImagesRequest(c, body)
++	require.NoError(t, err)
++	return parsed
++}
++
++func sharesMemory(outer, inner []byte) bool {
++	if len(outer) == 0 || len(inner) == 0 {
++		return false
++	}
++	start := uintptr(unsafe.Pointer(&outer[0]))
++	end := start + uintptr(len(outer))
++	p := uintptr(unsafe.Pointer(&inner[0]))
++	return p >= start && p+uintptr(len(inner)) <= end
++}
++
++func TestParseOpenAIImagesMultipart_UploadsShareRequestBody(t *testing.T) {
++	image := bytes.Repeat([]byte("image-bytes-"), 4096)
++	mask := bytes.Repeat([]byte("mask-"), 1024)
++	body, contentType := buildImagesEditMultipart(t, []string{"gpt-image-2"},
++		map[string][]byte{"image[]": image, "mask": mask})
++
++	parsed := parseImagesEditForTest(t, body, contentType)
++
++	require.Len(t, parsed.Uploads, 1)
++	require.Equal(t, image, parsed.Uploads[0].Data)
++	require.True(t, sharesMemory(body, parsed.Uploads[0].Data), "upload should borrow the request body")
++	require.Equal(t, len(parsed.Uploads[0].Data), cap(parsed.Uploads[0].Data), "borrowed slice must not allow appends into the body")
++	require.NotNil(t, parsed.MaskUpload)
++	require.Equal(t, mask, parsed.MaskUpload.Data)
++	require.True(t, sharesMemory(body, parsed.MaskUpload.Data))
++}
++
++func TestParseOpenAIImagesMultipart_IdenticalUploadsStayCorrect(t *testing.T) {
++	image := bytes.Repeat([]byte("same"), 512)
++	var buf bytes.Buffer
++	writer := multipart.NewWriter(&buf)
++	require.NoError(t, writer.WriteField("model", "gpt-image-2"))
++	require.NoError(t, writer.WriteField("prompt", "merge"))
++	for _, name := range []string{"a.png", "b.png"} {
++		part, err := writer.CreateFormFile("image[]", name)
++		require.NoError(t, err)
++		_, err = part.Write(image)
++		require.NoError(t, err)
++	}
++	require.NoError(t, writer.Close())
++
++	parsed := parseImagesEditForTest(t, buf.Bytes(), writer.FormDataContentType())
++
++	require.Len(t, parsed.Uploads, 2)
++	for _, upload := range parsed.Uploads {
++		require.Equal(t, image, upload.Data)
++		require.True(t, sharesMemory(buf.Bytes(), upload.Data))
++	}
++	require.NotSame(t, &parsed.Uploads[0].Data[0], &parsed.Uploads[1].Data[0], "each part should map to its own position")
++}
++
++func TestParseOpenAIImagesMultipart_DecodedPartKeepsOwnCopy(t *testing.T) {
++	var buf bytes.Buffer
++	writer := multipart.NewWriter(&buf)
++	require.NoError(t, writer.WriteField("model", "gpt-image-2"))
++	require.NoError(t, writer.WriteField("prompt", "edit"))
++	header := textproto.MIMEHeader{}
++	header.Set("Content-Disposition", `form-data; name="image"; filename="a.png"`)
++	header.Set("Content-Type", "image/png")
++	header.Set("Content-Transfer-Encoding", "quoted-printable")
++	part, err := writer.CreatePart(header)
++	require.NoError(t, err)
++	_, err = part.Write([]byte("caf=C3=A9"))
++	require.NoError(t, err)
++	require.NoError(t, writer.Close())
++
++	parsed := parseImagesEditForTest(t, buf.Bytes(), writer.FormDataContentType())
++
++	require.Len(t, parsed.Uploads, 1)
++	require.Equal(t, []byte("café"), parsed.Uploads[0].Data)
++	require.False(t, sharesMemory(buf.Bytes(), parsed.Uploads[0].Data))
++}
++
++func TestRewriteOpenAIImagesModel_MultipartSameModelForwardsOriginalBody(t *testing.T) {
++	body, contentType := buildImagesEditMultipart(t, []string{"gpt-image-2"},
++		map[string][]byte{"image[]": []byte("fake-image")})
++
++	forward, forwardType, err := rewriteOpenAIImagesModel(body, contentType, "gpt-image-2")
++
++	require.NoError(t, err)
++	require.Equal(t, contentType, forwardType)
++	require.Same(t, &body[0], &forward[0], "unchanged model must not copy the form")
++}
++
++func TestRewriteOpenAIImagesModel_MultipartRewritesWhenNeeded(t *testing.T) {
++	cases := []struct {
++		name   string
++		models []string
++		target string
++	}{
++		{name: "different model", models: []string{"gpt-image-2"}, target: "gpt-image-2.6-flare"},
++		{name: "missing model", models: nil, target: "gpt-image-2"},
++		{name: "duplicate model fields disagree", models: []string{"gpt-image-2", "other"}, target: "gpt-image-2"},
++		{name: "surrounding whitespace", models: []string{" gpt-image-2 "}, target: "gpt-image-2"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			body, contentType := buildImagesEditMultipart(t, tc.models,
++				map[string][]byte{"image[]": []byte("fake-image")})
++
++			forward, forwardType, err := rewriteOpenAIImagesModel(body, contentType, tc.target)
++
++			require.NoError(t, err)
++			require.NotSame(t, &body[0], &forward[0])
++			parsed := parseImagesEditForTest(t, forward, forwardType)
++			require.Equal(t, tc.target, parsed.Model)
++			require.Len(t, parsed.Uploads, 1)
++			require.Equal(t, []byte("fake-image"), parsed.Uploads[0].Data)
++		})
++	}
++}
++
++func TestRewriteOpenAIImagesModel_JSONSameModelForwardsOriginalBody(t *testing.T) {
++	body := []byte(`{"model":"gpt-image-2","prompt":"apple"}`)
++
++	forward, _, err := rewriteOpenAIImagesModel(body, "application/json", "gpt-image-2")
++	require.NoError(t, err)
++	require.Same(t, &body[0], &forward[0])
++
++	forward, _, err = rewriteOpenAIImagesModel(body, "application/json", "gpt-image-2.6-flare")
++	require.NoError(t, err)
++	require.JSONEq(t, `{"model":"gpt-image-2.6-flare","prompt":"apple"}`, string(forward))
++}
+-- 
+2.50.1 (Apple Git-155)
+

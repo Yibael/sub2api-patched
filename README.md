@@ -7,6 +7,9 @@
 | 补丁 | 作用 | 来源 |
 | --- | --- | --- |
 | `0001-forward-claude-code-agent-id-headers.patch` | 转发 Claude Code 子 agent 的 `x-claude-code-agent-id` / `x-claude-code-parent-agent-id` 请求头 | [Wei-Shaw/sub2api#7931](https://github.com/Wei-Shaw/sub2api/pull/7931)，作者 Cd1s |
+| `0002-images-multipart-avoid-extra-copies.patch` | `/v1/images/edits` 等 multipart 请求不再多存两份上传图片：解析出的图片引用请求体；OpenAI API key 账号在模型名不变时直接转发原始请求体 | 自写，官方暂无对应 issue / PR |
+
+为什么需要 0002：编辑请求在等上游的整段时间里，内存中存着请求体、解析时复制的图片、为改模型名重新拼的请求体共 3 份，请求体内存预算只计 1 份。200 个 2.77MB 的编辑同时在途时，sub2api 超出 GOMEMLIMIT 约 500MB，4GB 主机可用内存只剩约 270MB。打补丁后每个请求常驻从请求体 +6.98MB 降到 +0.01MB。
 
 为什么需要 0001：sub2api 只转发白名单（`backend/internal/service/gateway_service.go` 的 `allowedHeaders`）里的请求头，Claude Code 的头只放行了 `x-claude-code-session-id`。子 agent 的请求和主会话共用这个会话 ID，只能靠 agent ID 区分；ID 被丢掉后，下游的 CLIProxyAPI（以及 cred-guard 插件）把所有子 agent 都算进主会话，挤在同一个上游账号上。
 
