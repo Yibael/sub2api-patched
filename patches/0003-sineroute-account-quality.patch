@@ -1,0 +1,318 @@
+diff --git a/backend/internal/handler/admin/sineroute_account_quality.go b/backend/internal/handler/admin/sineroute_account_quality.go
+new file mode 100644
+index 000000000..f3ed587bf
+--- /dev/null
++++ b/backend/internal/handler/admin/sineroute_account_quality.go
+@@ -0,0 +1,34 @@
++package admin
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++// SineRouteQualityTest is a fixed, account-specific probe under the admin middleware.
++func (h *AccountHandler) SineRouteQualityTest(c *gin.Context) {
++	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
++	var req service.SineRouteQualityRequest
++	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
++	decoder.DisallowUnknownFields()
++	if err != nil || id <= 0 || decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF || !req.Valid() {
++		response.BadRequest(c, "Invalid quality test request")
++		return
++	}
++	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
++	defer cancel()
++	result, status, reason := h.accountTestService.SineRouteQualityTest(ctx, id, req)
++	if reason != "" {
++		response.ErrorWithDetails(c, status, "Account quality test failed", reason, nil)
++		return
++	}
++	response.Success(c, result)
++}
+diff --git a/backend/internal/handler/admin/sineroute_account_quality_test.go b/backend/internal/handler/admin/sineroute_account_quality_test.go
+new file mode 100644
+index 000000000..335c41bd7
+--- /dev/null
++++ b/backend/internal/handler/admin/sineroute_account_quality_test.go
+@@ -0,0 +1,25 @@
++package admin
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestSineRouteQualityValidation(t *testing.T) {
++	h := &AccountHandler{}
++	router := gin.New()
++	router.POST("/:id/quality-test", h.SineRouteQualityTest)
++	for _, body := range []string{
++		`{}`,
++		`{"preset":"pelican-html-v1","sample_id":"1","model":"gpt-5.4","reasoning_effort":"high","prompt":"arbitrary"}`,
++		`{"preset":"pelican-html-v1","sample_id":"1","model":"gpt-5.4","reasoning_effort":"high"}{}`,
++	} {
++		w := httptest.NewRecorder()
++		router.ServeHTTP(w, httptest.NewRequest("POST", "/1/quality-test", strings.NewReader(body)))
++		require.Equal(t, 400, w.Code)
++	}
++}
+diff --git a/backend/internal/server/routes/admin.go b/backend/internal/server/routes/admin.go
+index 058d52fff..d1e429765 100644
+--- a/backend/internal/server/routes/admin.go
++++ b/backend/internal/server/routes/admin.go
+@@ -398,6 +398,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
+ 		accounts.POST("/:id/opencode-go-usage/refresh", h.Admin.Account.RefreshOpenCodeGoUsage)
+ 		accounts.DELETE("/:id", h.Admin.Account.Delete)
+ 		accounts.POST("/:id/test", h.Admin.Account.Test)
++		accounts.POST("/:id/quality-test", h.Admin.Account.SineRouteQualityTest)
+ 		accounts.POST("/:id/recover-state", h.Admin.Account.RecoverState)
+ 		accounts.POST("/:id/refresh", h.Admin.Account.Refresh)
+ 		accounts.POST("/:id/apply-oauth-credentials", h.Admin.Account.ApplyOAuthCredentials)
+diff --git a/backend/internal/service/sineroute_account_quality.go b/backend/internal/service/sineroute_account_quality.go
+new file mode 100644
+index 000000000..06207e2e2
+--- /dev/null
++++ b/backend/internal/service/sineroute_account_quality.go
+@@ -0,0 +1,143 @@
++package service
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/tidwall/gjson"
++)
++
++const sineRoutePelicanPrompt = "请用内嵌 SVG 绘制一只鹈鹕骑自行车的 2D 动画。不要联网搜索、读写本地文件、调用工具或运行测试。用 CSS 或 SVG 原生动画实现，不使用 JavaScript 或外部资源。只返回一个完整、可独立打开的 HTML 文档，不加解释或 Markdown 代码围栏。"
++
++var sineRouteModel = regexp.MustCompile("^gpt-[a-z0-9][a-z0-9._-]{0,79}$")
++var sineRouteSample = regexp.MustCompile("^[A-Za-z0-9_-]{1,80}$")
++
++type SineRouteQualityRequest struct {
++	SampleID string `json:"sample_id"`
++	Preset   string `json:"preset"`
++	Model    string `json:"model"`
++	Effort   string `json:"reasoning_effort"`
++}
++
++func (r SineRouteQualityRequest) Valid() bool {
++	return r.Preset == "pelican-html-v1" && sineRouteSample.MatchString(r.SampleID) && sineRouteModel.MatchString(r.Model) && !strings.Contains(r.Model, "image") && (r.Effort == "medium" || r.Effort == "high" || r.Effort == "xhigh")
++}
++
++type SineRouteQualityResult struct {
++	SineRouteQualityRequest
++	TargetID        int64       `json:"target_account_id"`
++	AccountID       int64       `json:"account_id"`
++	UpstreamModel   string      `json:"upstream_model"`
++	ResponseModel   string      `json:"upstream_response_model,omitempty"`
++	UpstreamEffort  *string     `json:"upstream_reasoning_effort,omitempty"`
++	DurationMS      int64       `json:"duration_ms"`
++	Usage           OpenAIUsage `json:"usage"`
++	ReasoningTokens *int64      `json:"reasoning_tokens,omitempty"`
++	Status          string      `json:"status"`
++	Output          string      `json:"output_text"`
++}
++
++// The gateway writes its normalized Responses reply to this private writer.
++// Never forward the admin request headers or return raw upstream errors.
++type qualityWriter struct {
++	*httptest.ResponseRecorder
++	overflow bool
++}
++
++func (w *qualityWriter) Write(data []byte) (int, error) {
++	if w.Body.Len()+len(data) > 2<<20 {
++		w.overflow = true
++		return 0, http.ErrContentLength
++	}
++	return w.ResponseRecorder.Write(data)
++}
++
++func (s *AccountTestService) SineRouteQualityTest(ctx context.Context, id int64, r SineRouteQualityRequest) (*SineRouteQualityResult, int, string) {
++	if s == nil || s.openaiGatewayService == nil || s.accountRepo == nil {
++		return nil, 503, "QUALITY_UNAVAILABLE"
++	}
++	if !r.Valid() || id <= 0 {
++		return nil, 400, "INVALID_QUALITY_REQUEST"
++	}
++	a, err := s.accountRepo.GetByID(ctx, id)
++	if err != nil || a == nil || a.ID != id {
++		return nil, 404, "QUALITY_ACCOUNT_UNAVAILABLE"
++	}
++	if !a.IsOpenAI() || !a.IsSchedulable() || !a.IsModelSupported(r.Model) {
++		return nil, 409, "QUALITY_ACCOUNT_INELIGIBLE"
++	}
++
++	body, _ := json.Marshal(gin.H{
++		"model": r.Model, "reasoning": gin.H{"effort": r.Effort}, "store": false, "stream": false,
++		"instructions": "Return only the requested HTML document.",
++		"input":        []gin.H{{"type": "message", "role": "user", "content": []gin.H{{"type": "input_text", "text": sineRoutePelicanPrompt}}}},
++		"tools":        []string{}, "tool_choice": "none",
++	})
++	w := &qualityWriter{ResponseRecorder: httptest.NewRecorder()}
++	c, _ := gin.CreateTestContext(w)
++	c.Request, _ = http.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))
++	c.Request.Header.Set("Content-Type", "application/json")
++	c.Request.Header.Set("User-Agent", "SineRoute-Quality/1")
++	start := time.Now()
++
++	// Forward to this account once. Never invoke the gateway's account scheduler
++	// or handle a failover signal by selecting another credential.
++	res, err := s.openaiGatewayService.Forward(ctx, c, a, body)
++	if ctx.Err() != nil {
++		return nil, 504, "QUALITY_TIMEOUT"
++	}
++	if w.overflow {
++		return nil, 502, "QUALITY_OUTPUT_TOO_LARGE"
++	}
++	var fail *UpstreamFailoverError
++	if w.Code == 429 || (errors.As(err, &fail) && fail.StatusCode == 429) {
++		return nil, 429, "QUALITY_RATE_LIMITED"
++	}
++	if err != nil || res == nil || w.Code != 200 || res.ClientDisconnect {
++		return nil, 502, "QUALITY_UPSTREAM_ERROR"
++	}
++	raw := w.Body.Bytes()
++	if !gjson.ValidBytes(raw) {
++		return nil, 502, "QUALITY_INVALID_RESPONSE"
++	}
++	obj := gjson.ParseBytes(raw)
++	status := obj.Get("status").String()
++	if status != "completed" && status != "incomplete" {
++		return nil, 502, "QUALITY_INVALID_RESPONSE"
++	}
++	var text strings.Builder
++	for _, item := range obj.Get("output").Array() {
++		if item.Get("type").String() != "message" {
++			continue
++		}
++		for _, part := range item.Get("content").Array() {
++			if part.Get("type").String() == "output_text" {
++				text.WriteString(part.Get("text").String())
++			}
++		}
++	}
++	if status == "completed" && text.Len() == 0 {
++		return nil, 502, "QUALITY_MISSING_TEXT"
++	}
++	out := &SineRouteQualityResult{
++		SineRouteQualityRequest: r, TargetID: id, AccountID: a.ID, UpstreamModel: res.UpstreamModel,
++		ResponseModel: res.UpstreamResponseModel, UpstreamEffort: res.ReasoningEffort, DurationMS: time.Since(start).Milliseconds(),
++		Usage: res.Usage, Status: status, Output: text.String(),
++	}
++	if out.UpstreamModel == "" {
++		out.UpstreamModel = r.Model
++	}
++	if t := obj.Get("usage.output_tokens_details.reasoning_tokens"); t.Exists() {
++		v := t.Int()
++		out.ReasoningTokens = &v
++	}
++	return out, 200, ""
++}
+diff --git a/backend/internal/service/sineroute_account_quality_test.go b/backend/internal/service/sineroute_account_quality_test.go
+new file mode 100644
+index 000000000..0fe4acd59
+--- /dev/null
++++ b/backend/internal/service/sineroute_account_quality_test.go
+@@ -0,0 +1,80 @@
++package service
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/stretchr/testify/require"
++	"github.com/tidwall/gjson"
++)
++
++type qualityRepo struct {
++	AccountRepository
++	accounts map[int64]*Account
++}
++
++func (q qualityRepo) GetByID(_ context.Context, id int64) (*Account, error) {
++	return q.accounts[id], nil
++}
++
++type qualityTransport struct {
++	HTTPUpstream
++	t     *testing.T
++	calls []int64
++}
++
++func (q *qualityTransport) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
++	q.calls = append(q.calls, id)
++	require.Empty(q.t, req.Header.Get("x-api-key"))
++	require.Equal(q.t, "Bearer fake", req.Header.Get("Authorization"))
++	raw, err := io.ReadAll(req.Body)
++	require.NoError(q.t, err)
++	if id != 4 {
++		require.Contains(q.t, string(raw), "鹈鹕")
++		require.Equal(q.t, "high", gjson.GetBytes(raw, "reasoning.effort").String())
++	}
++	code := 200
++	body := `{"id":"resp_test","object":"response","status":"completed","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<html>"},{"type":"output_text","text":"</html>"}]}],"usage":{"input_tokens":8,"output_tokens":14,"output_tokens_details":{"reasoning_tokens":5}}}`
++	if id == 2 {
++		code = 429
++		body = `{"error":{"message":"rate limit exceeded"}}`
++	}
++	mime := "application/json"
++	if id == 4 {
++		mime = "text/event-stream"
++		body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + body + "}\n\n"
++	}
++	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {mime}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
++}
++func TestSineRouteQuality(t *testing.T) {
++	transport := &qualityTransport{t: t}
++	repo := qualityRepo{accounts: map[int64]*Account{}}
++	for _, id := range []int64{1, 2, 3} {
++		repo.accounts[id] = &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fake"}, Schedulable: id != 3, Status: StatusActive, Concurrency: 1}
++	}
++	s := &AccountTestService{accountRepo: repo, openaiGatewayService: &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: transport, accountRepo: repo}}
++	req := SineRouteQualityRequest{"sample1", "pelican-html-v1", "gpt-5.4", "high"}
++	result, status, reason := s.SineRouteQualityTest(context.Background(), 1, req)
++	require.Empty(t, reason)
++	require.Equal(t, 200, status)
++	require.EqualValues(t, 1, result.AccountID)
++	require.Equal(t, "<html></html>", result.Output)
++	require.Equal(t, 14, result.Usage.OutputTokens)
++	require.EqualValues(t, 5, *result.ReasoningTokens)
++	_, status, reason = s.SineRouteQualityTest(context.Background(), 2, req)
++	require.Equal(t, 429, status, reason)
++	_, status, _ = s.SineRouteQualityTest(context.Background(), 3, req)
++	require.Equal(t, 409, status)
++	repo.accounts[4] = &Account{ID: 4, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "fake"}, Schedulable: true, Status: StatusActive, Concurrency: 1}
++	result, status, reason = s.SineRouteQualityTest(context.Background(), 4, req)
++	require.Equal(t, 200, status, reason)
++	require.Equal(t, "<html></html>", result.Output)
++	req.Preset = "unknown"
++	_, status, _ = s.SineRouteQualityTest(context.Background(), 1, req)
++	require.Equal(t, 400, status)
++	require.Equal(t, []int64{1, 2, 4}, transport.calls)
++}
