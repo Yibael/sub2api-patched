@@ -83,10 +83,10 @@ index 058d52fff..d1e429765 100644
  		accounts.POST("/:id/apply-oauth-credentials", h.Admin.Account.ApplyOAuthCredentials)
 diff --git a/backend/internal/service/sineroute_account_quality.go b/backend/internal/service/sineroute_account_quality.go
 new file mode 100644
-index 000000000..06207e2e2
+index 000000000..0a002042b
 --- /dev/null
 +++ b/backend/internal/service/sineroute_account_quality.go
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,152 @@
 +package service
 +
 +import (
@@ -160,7 +160,7 @@ index 000000000..06207e2e2
 +	if err != nil || a == nil || a.ID != id {
 +		return nil, 404, "QUALITY_ACCOUNT_UNAVAILABLE"
 +	}
-+	if !a.IsOpenAI() || !a.IsSchedulable() || !a.IsModelSupported(r.Model) {
++	if !a.IsOpenAI() || !sineRouteQualityEligible(a) || !a.IsModelSupported(r.Model) {
 +		return nil, 409, "QUALITY_ACCOUNT_INELIGIBLE"
 +	}
 +
@@ -230,12 +230,21 @@ index 000000000..06207e2e2
 +	}
 +	return out, 200, ""
 +}
++
++// sineRouteQualityEligible is IsSchedulable without the manual switch: an
++// administrator tests an account they took out of scheduling, such as one
++// judged degraded, before letting it back in. Every other hold still applies.
++func sineRouteQualityEligible(a *Account) bool {
++	probe := *a
++	probe.Schedulable = true
++	return probe.IsSchedulable()
++}
 diff --git a/backend/internal/service/sineroute_account_quality_test.go b/backend/internal/service/sineroute_account_quality_test.go
 new file mode 100644
-index 000000000..0fe4acd59
+index 000000000..e23aebcfa
 --- /dev/null
 +++ b/backend/internal/service/sineroute_account_quality_test.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,84 @@
 +package service
 +
 +import (
@@ -305,7 +314,11 @@ index 000000000..0fe4acd59
 +	require.EqualValues(t, 5, *result.ReasoningTokens)
 +	_, status, reason = s.SineRouteQualityTest(context.Background(), 2, req)
 +	require.Equal(t, 429, status, reason)
-+	_, status, _ = s.SineRouteQualityTest(context.Background(), 3, req)
++	// Taken out of scheduling by hand, an account can still be tested; disabled, it cannot.
++	_, status, reason = s.SineRouteQualityTest(context.Background(), 3, req)
++	require.Equal(t, 200, status, reason)
++	repo.accounts[5] = &Account{ID: 5, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fake"}, Schedulable: true, Status: StatusDisabled, Concurrency: 1}
++	_, status, _ = s.SineRouteQualityTest(context.Background(), 5, req)
 +	require.Equal(t, 409, status)
 +	repo.accounts[4] = &Account{ID: 4, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "fake"}, Schedulable: true, Status: StatusActive, Concurrency: 1}
 +	result, status, reason = s.SineRouteQualityTest(context.Background(), 4, req)
@@ -314,5 +327,5 @@ index 000000000..0fe4acd59
 +	req.Preset = "unknown"
 +	_, status, _ = s.SineRouteQualityTest(context.Background(), 1, req)
 +	require.Equal(t, 400, status)
-+	require.Equal(t, []int64{1, 2, 4}, transport.calls)
++	require.Equal(t, []int64{1, 2, 3, 4}, transport.calls)
 +}
