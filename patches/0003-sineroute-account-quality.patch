@@ -1,6 +1,19 @@
+diff --git a/backend/cmd/server/wire_gen.go b/backend/cmd/server/wire_gen.go
+index 959138257..d0e17402e 100644
+--- a/backend/cmd/server/wire_gen.go
++++ b/backend/cmd/server/wire_gen.go
+@@ -213,7 +213,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
+ 	pluginHostInfo := providePluginHostInfo(buildInfo)
+ 	pluginKVStore := repository.NewPluginKVStore(redisClient)
+ 	pluginManager := service.ProvidePluginManager(pluginRepository, secretEncryptor, configConfig, pluginHostInfo, pluginKVStore, openAIGatewayService)
+-	accountTestService := service.ProvideAccountTestService(accountRepository, geminiTokenProvider, claudeTokenProvider, grokTokenProvider, antigravityGatewayService, httpUpstream, configConfig, tlsFingerprintProfileService, openAIGatewayService, settingService, pluginManager)
++	accountTestService := service.ProvideAccountTestService(gatewayService, geminiMessagesCompatService, accountRepository, geminiTokenProvider, claudeTokenProvider, grokTokenProvider, antigravityGatewayService, httpUpstream, configConfig, tlsFingerprintProfileService, openAIGatewayService, settingService, pluginManager)
+ 	crsSyncService := service.NewCRSSyncService(accountRepository, proxyRepository, oAuthService, openAIOAuthService, geminiOAuthService, configConfig)
+ 	accountHandler := admin.ProvideAccountHandler(configConfig, adminService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, rateLimitService, accountUsageService, accountTestService, concurrencyService, crsSyncService, sessionLimitCache, rpmCache, compositeTokenCacheInvalidator, grokQuotaService)
+ 	adminAnnouncementHandler := admin.NewAnnouncementHandler(announcementService)
 diff --git a/backend/internal/handler/admin/sineroute_account_quality.go b/backend/internal/handler/admin/sineroute_account_quality.go
 new file mode 100644
-index 000000000..f3ed587bf
+index 000000000..3642523c9
 --- /dev/null
 +++ b/backend/internal/handler/admin/sineroute_account_quality.go
 @@ -0,0 +1,34 @@
@@ -23,7 +36,7 @@ index 000000000..f3ed587bf
 +func (h *AccountHandler) SineRouteQualityTest(c *gin.Context) {
 +	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 +	var req service.SineRouteQualityRequest
-+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
++	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 16384))
 +	decoder.DisallowUnknownFields()
 +	if err != nil || id <= 0 || decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF || !req.Valid() {
 +		response.BadRequest(c, "Invalid quality test request")
@@ -81,12 +94,25 @@ index 058d52fff..d1e429765 100644
  		accounts.POST("/:id/recover-state", h.Admin.Account.RecoverState)
  		accounts.POST("/:id/refresh", h.Admin.Account.Refresh)
  		accounts.POST("/:id/apply-oauth-credentials", h.Admin.Account.ApplyOAuthCredentials)
+diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
+index e8aed780a..d788c485e 100644
+--- a/backend/internal/service/account_test_service.go
++++ b/backend/internal/service/account_test_service.go
+@@ -138,6 +138,8 @@ func normalizeGrokAccountTestMode(mode string) string {
+ 
+ // AccountTestService handles account testing operations
+ type AccountTestService struct {
++	qualityGateway            *GatewayService
++	qualityGemini             *GeminiMessagesCompatService
+ 	accountRepo               AccountRepository
+ 	geminiTokenProvider       *GeminiTokenProvider
+ 	claudeTokenProvider       *ClaudeTokenProvider
 diff --git a/backend/internal/service/sineroute_account_quality.go b/backend/internal/service/sineroute_account_quality.go
 new file mode 100644
-index 000000000..0a002042b
+index 000000000..04755404e
 --- /dev/null
 +++ b/backend/internal/service/sineroute_account_quality.go
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,190 @@
 +package service
 +
 +import (
@@ -106,10 +132,11 @@ index 000000000..0a002042b
 +
 +const sineRoutePelicanPrompt = "请用内嵌 SVG 绘制一只鹈鹕骑自行车的 2D 动画。不要联网搜索、读写本地文件、调用工具或运行测试。用 CSS 或 SVG 原生动画实现，不使用 JavaScript 或外部资源。只返回一个完整、可独立打开的 HTML 文档，不加解释或 Markdown 代码围栏。"
 +
-+var sineRouteModel = regexp.MustCompile("^gpt-[a-z0-9][a-z0-9._-]{0,79}$")
++var sineRouteModel = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
 +var sineRouteSample = regexp.MustCompile("^[A-Za-z0-9_-]{1,80}$")
 +
 +type SineRouteQualityRequest struct {
++	Question string `json:"question,omitempty"`
 +	SampleID string `json:"sample_id"`
 +	Preset   string `json:"preset"`
 +	Model    string `json:"model"`
@@ -117,7 +144,9 @@ index 000000000..0a002042b
 +}
 +
 +func (r SineRouteQualityRequest) Valid() bool {
-+	return r.Preset == "pelican-html-v1" && sineRouteSample.MatchString(r.SampleID) && sineRouteModel.MatchString(r.Model) && !strings.Contains(r.Model, "image") && (r.Effort == "medium" || r.Effort == "high" || r.Effort == "xhigh")
++	valid := (r.Preset == "pelican-html-v1" && r.Question == "") ||
++		(r.Preset == "dubias-v1" && len(r.Question) <= 8192 && strings.TrimSpace(r.Question) != "")
++	return valid && sineRouteSample.MatchString(r.SampleID) && sineRouteModel.MatchString(r.Model) && !strings.Contains(r.Model, "image") && (r.Effort == "low" || r.Effort == "medium" || r.Effort == "high" || r.Effort == "xhigh")
 +}
 +
 +type SineRouteQualityResult struct {
@@ -160,14 +189,19 @@ index 000000000..0a002042b
 +	if err != nil || a == nil || a.ID != id {
 +		return nil, 404, "QUALITY_ACCOUNT_UNAVAILABLE"
 +	}
-+	if !a.IsOpenAI() || !sineRouteQualityEligible(a) || !a.IsModelSupported(r.Model) {
++	if !sineRouteQualityEligible(a) || !a.IsModelSupported(r.Model) {
 +		return nil, 409, "QUALITY_ACCOUNT_INELIGIBLE"
 +	}
 +
++	prompt, instructions := sineRoutePelicanPrompt, "Return only the requested HTML document."
++	if r.Preset == "dubias-v1" {
++		prompt, instructions = r.Question, "Follow the instructions in the question."
++	}
++	r.Question = ""
 +	body, _ := json.Marshal(gin.H{
 +		"model": r.Model, "reasoning": gin.H{"effort": r.Effort}, "store": false, "stream": false,
-+		"instructions": "Return only the requested HTML document.",
-+		"input":        []gin.H{{"type": "message", "role": "user", "content": []gin.H{{"type": "input_text", "text": sineRoutePelicanPrompt}}}},
++		"instructions": instructions,
++		"input":        []gin.H{{"type": "message", "role": "user", "content": []gin.H{{"type": "input_text", "text": prompt}}}},
 +		"tools":        []string{}, "tool_choice": "none",
 +	})
 +	w := &qualityWriter{ResponseRecorder: httptest.NewRecorder()}
@@ -179,7 +213,7 @@ index 000000000..0a002042b
 +
 +	// Forward to this account once. Never invoke the gateway's account scheduler
 +	// or handle a failover signal by selecting another credential.
-+	res, err := s.openaiGatewayService.Forward(ctx, c, a, body)
++	res, err := s.forwardQuality(ctx, c, a, body)
 +	if ctx.Err() != nil {
 +		return nil, 504, "QUALITY_TIMEOUT"
 +	}
@@ -239,12 +273,42 @@ index 000000000..0a002042b
 +	probe.Schedulable = true
 +	return probe.IsSchedulable()
 +}
++
++func (s *AccountTestService) forwardQuality(ctx context.Context, c *gin.Context, a *Account, body []byte) (*OpenAIForwardResult, error) {
++	var res *ForwardResult
++	var err error
++	switch {
++	case a.IsGemini():
++		if s.qualityGemini == nil {
++			return nil, errors.New("no Gemini gateway")
++		}
++		res, err = s.qualityGemini.ForwardAsResponses(ctx, c, a, body)
++	case a.Platform == PlatformAntigravity:
++		if s.antigravityGatewayService == nil {
++			return nil, errors.New("no Antigravity gateway")
++		}
++		res, err = s.antigravityGatewayService.ForwardAsResponses(ctx, c, a, body, nil)
++	case a.Platform == PlatformAnthropic || (!a.RequiresOpenAIProtocolChain() && !a.UsesNativeCNResponses() && (a.IsAnthropicProtocol() || a.IsAdaptiveAPIProtocol())):
++		if s.qualityGateway == nil {
++			return nil, errors.New("no messages gateway")
++		}
++		res, err = s.qualityGateway.ForwardAsResponses(ctx, c, a, body, nil)
++	default:
++		return s.openaiGatewayService.Forward(ctx, c, a, body)
++	}
++	if err != nil || res == nil {
++		return nil, err
++	}
++	return &OpenAIForwardResult{UpstreamModel: res.UpstreamModel, UpstreamResponseModel: res.UpstreamResponseModel,
++		ReasoningEffort: res.ReasoningEffort, ClientDisconnect: res.ClientDisconnect,
++		Usage: OpenAIUsage{InputTokens: res.Usage.InputTokens, OutputTokens: res.Usage.OutputTokens}}, nil
++}
 diff --git a/backend/internal/service/sineroute_account_quality_test.go b/backend/internal/service/sineroute_account_quality_test.go
 new file mode 100644
-index 000000000..e23aebcfa
+index 000000000..a1e6b6c74
 --- /dev/null
 +++ b/backend/internal/service/sineroute_account_quality_test.go
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,95 @@
 +package service
 +
 +import (
@@ -280,7 +344,10 @@ index 000000000..e23aebcfa
 +	require.Equal(q.t, "Bearer fake", req.Header.Get("Authorization"))
 +	raw, err := io.ReadAll(req.Body)
 +	require.NoError(q.t, err)
-+	if id != 4 {
++	if id == 6 {
++		require.Equal(q.t, "low", gjson.GetBytes(raw, "reasoning.effort").String())
++		require.Contains(q.t, string(raw), "question-test")
++	} else if id != 4 {
 +		require.Contains(q.t, string(raw), "鹈鹕")
 +		require.Equal(q.t, "high", gjson.GetBytes(raw, "reasoning.effort").String())
 +	}
@@ -304,7 +371,7 @@ index 000000000..e23aebcfa
 +		repo.accounts[id] = &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fake"}, Schedulable: id != 3, Status: StatusActive, Concurrency: 1}
 +	}
 +	s := &AccountTestService{accountRepo: repo, openaiGatewayService: &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: transport, accountRepo: repo}}
-+	req := SineRouteQualityRequest{"sample1", "pelican-html-v1", "gpt-5.4", "high"}
++	req := SineRouteQualityRequest{"", "sample1", "pelican-html-v1", "gpt-5.4", "high"}
 +	result, status, reason := s.SineRouteQualityTest(context.Background(), 1, req)
 +	require.Empty(t, reason)
 +	require.Equal(t, 200, status)
@@ -324,8 +391,38 @@ index 000000000..e23aebcfa
 +	result, status, reason = s.SineRouteQualityTest(context.Background(), 4, req)
 +	require.Equal(t, 200, status, reason)
 +	require.Equal(t, "<html></html>", result.Output)
++	repo.accounts[6] = &Account{ID: 6, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fake"}, Schedulable: true, Status: StatusActive, Concurrency: 1}
++	req.Preset, req.Question, req.Effort = "dubias-v1", "question-test", "low"
++	_, status, reason = s.SineRouteQualityTest(context.Background(), 6, req)
++	require.Equal(t, 200, status, reason)
++	for _, model := range []string{"claude-opus-5-5", "gemini-3-pro", "grok-4"} {
++		req.Model = model
++		require.True(t, req.Valid())
++	}
 +	req.Preset = "unknown"
 +	_, status, _ = s.SineRouteQualityTest(context.Background(), 1, req)
 +	require.Equal(t, 400, status)
-+	require.Equal(t, []int64{1, 2, 3, 4}, transport.calls)
++	require.Equal(t, []int64{1, 2, 3, 4, 6}, transport.calls)
 +}
+diff --git a/backend/internal/service/wire.go b/backend/internal/service/wire.go
+index 97ca115e4..86408c6d8 100644
+--- a/backend/internal/service/wire.go
++++ b/backend/internal/service/wire.go
+@@ -261,6 +261,8 @@ func ProvideAccountUsageService(
+ }
+ 
+ func ProvideAccountTestService(
++	qualityGateway *GatewayService,
++	qualityGemini *GeminiMessagesCompatService,
+ 	accountRepo AccountRepository,
+ 	geminiTokenProvider *GeminiTokenProvider,
+ 	claudeTokenProvider *ClaudeTokenProvider,
+@@ -284,6 +286,8 @@ func ProvideAccountTestService(
+ 		tlsFPProfileService,
+ 	)
+ 	service.agentIdentityWS = openAIGatewayService
++	service.qualityGateway = qualityGateway
++	service.qualityGemini = qualityGemini
+ 	service.SetOpenAIGatewayService(openAIGatewayService)
+ 	service.SetSettingService(settingService)
+ 	service.SetPluginManager(pluginManager)
