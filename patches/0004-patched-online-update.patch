@@ -1,0 +1,649 @@
+diff --git a/backend/internal/repository/update_cache.go b/backend/internal/repository/update_cache.go
+index 86a8f14..d431b6f 100644
+--- a/backend/internal/repository/update_cache.go
++++ b/backend/internal/repository/update_cache.go
+@@ -8,7 +8,7 @@ import (
+ 	"github.com/redis/go-redis/v9"
+ )
+ 
+-const updateCacheKey = "update:latest"
++const updateCacheKey = "update:yibael:patched:latest"
+ 
+ type updateCache struct {
+ 	rdb *redis.Client
+diff --git a/backend/internal/service/update_service.go b/backend/internal/service/update_service.go
+index ac61d03..d741d8a 100644
+--- a/backend/internal/service/update_service.go
++++ b/backend/internal/service/update_service.go
+@@ -11,9 +11,9 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
+-	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"regexp"
+ 	"runtime"
+ 	"sort"
+ 	"strconv"
+@@ -32,11 +32,7 @@ var (
+ const (
+ 	updateCacheKey = "update_check_cache"
+ 	updateCacheTTL = 1200 // 20 minutes
+-	githubRepo     = "Wei-Shaw/sub2api"
+-
+-	// Security: allowed download domains for updates
+-	allowedDownloadHost = "github.com"
+-	allowedAssetHost    = "objects.githubusercontent.com"
++	githubRepo     = "Yibael/sub2api-patched"
+ 
+ 	// Security: max download size (500MB)
+ 	maxDownloadSize = 500 * 1024 * 1024
+@@ -169,7 +165,8 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*UpdateInf
+ // PerformUpdate downloads and applies the update
+ // Uses atomic file replacement pattern for safe in-place updates
+ func (s *UpdateService) PerformUpdate(ctx context.Context) error {
+-	info, err := s.CheckUpdate(ctx, true)
++	// Do not install a cached release when GitHub is unavailable.
++	info, err := s.fetchLatestRelease(ctx)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -178,39 +175,39 @@ func (s *UpdateService) PerformUpdate(ctx context.Context) error {
+ 		return ErrNoUpdateAvailable
+ 	}
+ 
+-	return s.applyReleaseAssets(ctx, info.ReleaseInfo.Assets)
++	return s.applyReleaseAssets(ctx, info.LatestVersion, info.ReleaseInfo.Assets)
+ }
+ 
+ // applyReleaseAssets downloads the platform archive from the given release assets,
+ // verifies its checksum, and atomically swaps the running binary.
+ // Shared by PerformUpdate (latest) and RollbackToVersion (specific older version).
+-func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []Asset) error {
+-	// Find matching archive and checksum for current platform
+-	archiveName := s.getArchiveName()
+-	var downloadURL string
+-	var checksumURL string
+-
++func (s *UpdateService) applyReleaseAssets(ctx context.Context, version string, releaseAssets []Asset) error {
++	if !patchedVersion.MatchString(version) {
++		return fmt.Errorf("invalid patched version: %q", version)
++	}
++	// Pin both assets to the selected repository, tag, platform and filename.
++	archive := fmt.Sprintf("sub2api_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
++	base := "https://github.com/" + githubRepo + "/releases/download/v" + version + "/"
++	var downloadURL, checksumURL string
+ 	for _, asset := range releaseAssets {
+-		if strings.Contains(asset.Name, archiveName) && !strings.HasSuffix(asset.Name, ".txt") {
++		switch asset.Name {
++		case archive:
++			if downloadURL != "" || asset.DownloadURL != base+archive {
++				return fmt.Errorf("invalid patched archive URL")
++			}
+ 			downloadURL = asset.DownloadURL
+-		}
+-		if asset.Name == "checksums.txt" {
++		case "checksums.txt":
++			if checksumURL != "" || asset.DownloadURL != base+asset.Name {
++				return fmt.Errorf("invalid patched checksum URL")
++			}
+ 			checksumURL = asset.DownloadURL
+ 		}
+ 	}
+-
+ 	if downloadURL == "" {
+ 		return fmt.Errorf("no compatible release found for %s/%s", runtime.GOOS, runtime.GOARCH)
+ 	}
+-
+-	// SECURITY: Validate download URL is from trusted domain
+-	if err := validateDownloadURL(downloadURL); err != nil {
+-		return fmt.Errorf("invalid download URL: %w", err)
+-	}
+-	if checksumURL != "" {
+-		if err := validateDownloadURL(checksumURL); err != nil {
+-			return fmt.Errorf("invalid checksum URL: %w", err)
+-		}
++	if checksumURL == "" {
++		return fmt.Errorf("patched release missing checksums.txt")
+ 	}
+ 
+ 	// Resolve canonical on-disk executable path (safe across multiple hot reloads on Linux
+@@ -236,11 +233,8 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
+ 		return fmt.Errorf("download failed: %w", err)
+ 	}
+ 
+-	// Verify checksum if available
+-	if checksumURL != "" {
+-		if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
+-			return fmt.Errorf("checksum verification failed: %w", err)
+-		}
++	if err := s.verifyChecksum(ctx, archivePath, checksumURL); err != nil {
++		return fmt.Errorf("checksum verification failed: %w", err)
+ 	}
+ 
+ 	// Extract binary from archive (preserve .exe extension on Windows so preflight CreateProcess succeeds)
+@@ -402,7 +396,7 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
+ 		}
+ 	}
+ 
+-	return s.applyReleaseAssets(ctx, assets)
++	return s.applyReleaseAssets(ctx, target, assets)
+ }
+ 
+ // fetchRollbackCandidates fetches recent releases and keeps the newest
+@@ -420,7 +414,7 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
+ 			continue
+ 		}
+ 		v := strings.TrimPrefix(r.TagName, "v")
+-		if v == "" || seen[v] {
++		if !patchedVersion.MatchString(v) || r.TagName != "v"+v || seen[v] {
+ 			continue
+ 		}
+ 		// Only versions strictly older than current (also excludes current itself)
+@@ -450,7 +444,13 @@ func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, er
+ 		return nil, err
+ 	}
+ 
++	if release == nil || release.Draft || release.Prerelease || !strings.HasPrefix(release.TagName, "v") {
++		return nil, fmt.Errorf("not a published patched release")
++	}
+ 	latestVersion := strings.TrimPrefix(release.TagName, "v")
++	if !patchedVersion.MatchString(latestVersion) {
++		return nil, fmt.Errorf("unexpected patched release tag: %q", release.TagName)
++	}
+ 
+ 	assets := make([]Asset, len(release.Assets))
+ 	for i, a := range release.Assets {
+@@ -481,38 +481,6 @@ func (s *UpdateService) downloadFile(ctx context.Context, downloadURL, dest stri
+ 	return s.githubClient.DownloadFile(ctx, downloadURL, dest, maxDownloadSize)
+ }
+ 
+-func (s *UpdateService) getArchiveName() string {
+-	osName := runtime.GOOS
+-	arch := runtime.GOARCH
+-	return fmt.Sprintf("%s_%s", osName, arch)
+-}
+-
+-// validateDownloadURL checks if the URL is from an allowed domain
+-// SECURITY: This prevents SSRF and ensures downloads only come from trusted GitHub domains
+-func validateDownloadURL(rawURL string) error {
+-	parsedURL, err := url.Parse(rawURL)
+-	if err != nil {
+-		return fmt.Errorf("invalid URL: %w", err)
+-	}
+-
+-	// Must be HTTPS
+-	if parsedURL.Scheme != "https" {
+-		return fmt.Errorf("only HTTPS URLs are allowed")
+-	}
+-
+-	// Check against allowed hosts
+-	host := parsedURL.Host
+-	// GitHub release URLs can be from github.com or objects.githubusercontent.com
+-	if host != allowedDownloadHost &&
+-		!strings.HasSuffix(host, "."+allowedDownloadHost) &&
+-		host != allowedAssetHost &&
+-		!strings.HasSuffix(host, "."+allowedAssetHost) {
+-		return fmt.Errorf("download from untrusted host: %s", host)
+-	}
+-
+-	return nil
+-}
+-
+ func (s *UpdateService) verifyChecksum(ctx context.Context, filePath, checksumURL string) error {
+ 	// Download checksums file
+ 	checksumData, err := s.githubClient.FetchChecksumFile(ctx, checksumURL)
+@@ -735,12 +703,14 @@ func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {
+ 	_ = s.cache.SetUpdateInfo(ctx, string(data), time.Duration(updateCacheTTL)*time.Second)
+ }
+ 
+-// compareVersions compares two semantic versions
++var patchedVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})-p[1-9][0-9]{0,8}$`)
++
++// Compare the numeric patch revision after the three upstream components.
+ func compareVersions(current, latest string) int {
+ 	currentParts := parseVersion(current)
+ 	latestParts := parseVersion(latest)
+ 
+-	for i := 0; i < 3; i++ {
++	for i := range currentParts {
+ 		if currentParts[i] < latestParts[i] {
+ 			return -1
+ 		}
+@@ -751,17 +721,12 @@ func compareVersions(current, latest string) int {
+ 	return 0
+ }
+ 
+-func parseVersion(v string) [3]int {
+-	v = strings.TrimPrefix(v, "v")
+-	if idx := strings.IndexByte(v, '-'); idx != -1 {
+-		v = v[:idx]
+-	}
+-	parts := strings.Split(v, ".")
+-	result := [3]int{0, 0, 0}
+-	for i := 0; i < len(parts) && i < 3; i++ {
+-		if parsed, err := strconv.Atoi(parts[i]); err == nil {
+-			result[i] = parsed
+-		}
++func parseVersion(v string) [4]int {
++	base, revision, _ := strings.Cut(strings.TrimPrefix(v, "v"), "-p")
++	var result [4]int
++	for i, part := range strings.SplitN(base, ".", 3) {
++		result[i], _ = strconv.Atoi(part)
+ 	}
++	result[3], _ = strconv.Atoi(revision)
+ 	return result
+ }
+diff --git a/backend/internal/service/update_service_test.go b/backend/internal/service/update_service_test.go
+index 0e8df3f..94937e6 100644
+--- a/backend/internal/service/update_service_test.go
++++ b/backend/internal/service/update_service_test.go
+@@ -64,11 +64,11 @@ func TestUpdateServicePerformUpdateNoUpdateReturnsSentinel(t *testing.T) {
+ 		&updateServiceCacheStub{},
+ 		&updateServiceGitHubClientStub{
+ 			release: &GitHubRelease{
+-				TagName: "v0.1.132",
+-				Name:    "v0.1.132",
++				TagName: "v0.1.132-p1",
++				Name:    "v0.1.132-p1",
+ 			},
+ 		},
+-		"0.1.132",
++		"0.1.132-p1",
+ 		"release",
+ 	)
+ 
+@@ -90,50 +90,50 @@ func newRollbackTestService(current string, releases []*GitHubRelease) *UpdateSe
+ 
+ func TestUpdateServiceListRollbackVersionsFiltersAndCaps(t *testing.T) {
+ 	releases := []*GitHubRelease{
+-		{TagName: "v0.1.148", PublishedAt: "2026-07-09T00:00:00Z"},                       // newer than current: excluded
+-		{TagName: "v0.1.147", PublishedAt: "2026-07-08T00:00:00Z"},                       // current: excluded
++		{TagName: "v0.1.148-p1", PublishedAt: "2026-07-09T00:00:00Z"},                    // newer than current: excluded
++		{TagName: "v0.1.147-p1", PublishedAt: "2026-07-08T00:00:00Z"},                    // current: excluded
+ 		{TagName: "v0.1.146-rc1", PublishedAt: "2026-07-07T12:00:00Z", Prerelease: true}, // prerelease: excluded
+-		{TagName: "v0.1.146", PublishedAt: "2026-07-07T00:00:00Z"},
+-		{TagName: "v0.1.145", PublishedAt: "2026-07-06T00:00:00Z", Draft: true}, // draft: excluded
+-		{TagName: "v0.1.144", PublishedAt: "2026-07-05T00:00:00Z"},
+-		{TagName: "v0.1.144", PublishedAt: "2026-07-05T00:00:00Z"}, // duplicate: excluded
+-		{TagName: "v0.1.143", PublishedAt: "2026-07-04T00:00:00Z"},
+-		{TagName: "v0.1.142", PublishedAt: "2026-07-03T00:00:00Z"}, // beyond cap of 3: excluded
++		{TagName: "v0.1.146-p1", PublishedAt: "2026-07-07T00:00:00Z"},
++		{TagName: "v0.1.145-p1", PublishedAt: "2026-07-06T00:00:00Z", Draft: true}, // draft: excluded
++		{TagName: "v0.1.144-p1", PublishedAt: "2026-07-05T00:00:00Z"},
++		{TagName: "v0.1.144-p1", PublishedAt: "2026-07-05T00:00:00Z"}, // duplicate: excluded
++		{TagName: "v0.1.143-p1", PublishedAt: "2026-07-04T00:00:00Z"},
++		{TagName: "v0.1.142-p1", PublishedAt: "2026-07-03T00:00:00Z"}, // beyond cap of 3: excluded
+ 	}
+-	svc := newRollbackTestService("0.1.147", releases)
++	svc := newRollbackTestService("0.1.147-p1", releases)
+ 
+ 	versions, err := svc.ListRollbackVersions(context.Background())
+ 
+ 	require.NoError(t, err)
+ 	require.Len(t, versions, 3)
+-	require.Equal(t, "0.1.146", versions[0].Version)
+-	require.Equal(t, "0.1.144", versions[1].Version)
+-	require.Equal(t, "0.1.143", versions[2].Version)
++	require.Equal(t, "0.1.146-p1", versions[0].Version)
++	require.Equal(t, "0.1.144-p1", versions[1].Version)
++	require.Equal(t, "0.1.143-p1", versions[2].Version)
+ }
+ 
+ func TestUpdateServiceListRollbackVersionsSortsUnorderedInput(t *testing.T) {
+ 	releases := []*GitHubRelease{
+-		{TagName: "v0.1.144"},
+-		{TagName: "v0.1.146"},
+-		{TagName: "v0.1.145"},
++		{TagName: "v0.1.144-p1"},
++		{TagName: "v0.1.146-p1"},
++		{TagName: "v0.1.145-p1"},
+ 	}
+-	svc := newRollbackTestService("0.1.147", releases)
++	svc := newRollbackTestService("0.1.147-p1", releases)
+ 
+ 	versions, err := svc.ListRollbackVersions(context.Background())
+ 
+ 	require.NoError(t, err)
+ 	require.Len(t, versions, 3)
+-	require.Equal(t, "0.1.146", versions[0].Version)
+-	require.Equal(t, "0.1.145", versions[1].Version)
+-	require.Equal(t, "0.1.144", versions[2].Version)
++	require.Equal(t, "0.1.146-p1", versions[0].Version)
++	require.Equal(t, "0.1.145-p1", versions[1].Version)
++	require.Equal(t, "0.1.144-p1", versions[2].Version)
+ }
+ 
+ func TestUpdateServiceListRollbackVersionsEmptyWhenNoneOlder(t *testing.T) {
+ 	releases := []*GitHubRelease{
+-		{TagName: "v0.1.147"},
+-		{TagName: "v0.1.148"},
++		{TagName: "v0.1.147-p1"},
++		{TagName: "v0.1.148-p1"},
+ 	}
+-	svc := newRollbackTestService("0.1.147", releases)
++	svc := newRollbackTestService("0.1.147-p1", releases)
+ 
+ 	versions, err := svc.ListRollbackVersions(context.Background())
+ 
+@@ -145,7 +145,7 @@ func TestUpdateServiceListRollbackVersionsPropagatesFetchError(t *testing.T) {
+ 	svc := NewUpdateService(
+ 		&updateServiceCacheStub{},
+ 		&updateServiceGitHubClientStub{recentErr: errors.New("github unavailable")},
+-		"0.1.147",
++		"0.1.147-p1",
+ 		"release",
+ 	)
+ 
+@@ -157,23 +157,23 @@ func TestUpdateServiceListRollbackVersionsPropagatesFetchError(t *testing.T) {
+ 
+ func TestUpdateServiceRollbackToVersionRejectsDisallowedTargets(t *testing.T) {
+ 	releases := []*GitHubRelease{
+-		{TagName: "v0.1.148"},
+-		{TagName: "v0.1.147"},
+-		{TagName: "v0.1.146"},
+-		{TagName: "v0.1.145"},
+-		{TagName: "v0.1.144"},
+-		{TagName: "v0.1.143"},
+-		{TagName: "v0.1.142"},
++		{TagName: "v0.1.148-p1"},
++		{TagName: "v0.1.147-p1"},
++		{TagName: "v0.1.146-p1"},
++		{TagName: "v0.1.145-p1"},
++		{TagName: "v0.1.144-p1"},
++		{TagName: "v0.1.143-p1"},
++		{TagName: "v0.1.142-p1"},
+ 	}
+-	svc := newRollbackTestService("0.1.147", releases)
++	svc := newRollbackTestService("0.1.147-p1", releases)
+ 
+ 	for _, target := range []string{
+-		"",         // empty
+-		"0.1.147",  // current version
+-		"v0.1.147", // current version with prefix
+-		"0.1.148",  // newer than current
+-		"0.1.142",  // older than the 3 most recent
+-		"9.9.9",    // nonexistent
++		"",            // empty
++		"0.1.147-p1",  // current version
++		"v0.1.147-p1", // current version with prefix
++		"0.1.148-p1",  // newer than current
++		"0.1.142-p1",  // older than the 3 most recent
++		"9.9.9",       // nonexistent
+ 	} {
+ 		err := svc.RollbackToVersion(context.Background(), target)
+ 		require.ErrorIs(t, err, ErrRollbackVersionNotAllowed, "target %q should be rejected", target)
+@@ -184,12 +184,12 @@ func TestUpdateServiceRollbackToVersionAcceptsVPrefix(t *testing.T) {
+ 	// No platform asset in the release: the target passes the allowlist check
+ 	// and fails later at asset lookup, proving the version itself was accepted.
+ 	releases := []*GitHubRelease{
+-		{TagName: "v0.1.147"},
+-		{TagName: "v0.1.146"},
++		{TagName: "v0.1.147-p1"},
++		{TagName: "v0.1.146-p1"},
+ 	}
+-	svc := newRollbackTestService("0.1.147", releases)
++	svc := newRollbackTestService("0.1.147-p1", releases)
+ 
+-	err := svc.RollbackToVersion(context.Background(), "v0.1.146")
++	err := svc.RollbackToVersion(context.Background(), "v0.1.146-p1")
+ 
+ 	require.Error(t, err)
+ 	require.NotErrorIs(t, err, ErrRollbackVersionNotAllowed)
+@@ -242,7 +242,7 @@ func buildZipWithBinary(t *testing.T, name string, payload []byte) []byte {
+ }
+ 
+ func TestUpdateServiceExtractBinarySupportsTarGzAndZip(t *testing.T) {
+-	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.0", "release")
++	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.0-p1", "release")
+ 	dir := t.TempDir()
+ 
+ 	t.Run("tar.gz extraction", func(t *testing.T) {
+@@ -279,7 +279,7 @@ func TestUpdateServicePerformUpdateRejectsUnverifiedBinaryAndPreservesCurrent(t
+ 	originalBytes := []byte("original-valid-binary")
+ 	require.NoError(t, os.WriteFile(exePath, originalBytes, 0o755))
+ 
+-	archiveName := fmt.Sprintf("sub2api_0.2.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
++	archiveName := fmt.Sprintf("sub2api_0.2.0-p1_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+ 	badPayload := []byte("corrupted-or-wrong-arch-payload-that-is-not-a-valid-executable-at-all")
+ 	archiveBytes := buildTarGzWithBinary(t, "sub2api", badPayload)
+ 
+@@ -288,16 +288,16 @@ func TestUpdateServicePerformUpdateRejectsUnverifiedBinaryAndPreservesCurrent(t
+ 		archiveName:  archiveName,
+ 		updateServiceGitHubClientStub: updateServiceGitHubClientStub{
+ 			release: &GitHubRelease{
+-				TagName: "v0.2.0",
++				TagName: "v0.2.0-p1",
+ 				Assets: []GitHubAsset{
+-					{Name: archiveName, BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/" + archiveName},
+-					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/checksums.txt"},
++					{Name: archiveName, BrowserDownloadURL: "https://github.com/Yibael/sub2api-patched/releases/download/v0.2.0-p1/" + archiveName},
++					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Yibael/sub2api-patched/releases/download/v0.2.0-p1/checksums.txt"},
+ 				},
+ 			},
+ 		},
+ 	}
+ 
+-	svc := NewUpdateService(&updateServiceCacheStub{}, gh, "0.1.0", "release")
++	svc := NewUpdateService(&updateServiceCacheStub{}, gh, "0.1.0-p1", "release")
+ 	svc.executablePathFn = func() (string, error) { return exePath, nil }
+ 	// Use real production verifier: badPayload is neither ELF/Mach-O/PE nor runnable.
+ 	err := svc.PerformUpdate(context.Background())
+@@ -321,24 +321,24 @@ func TestUpdateServicePerformUpdateAndImmediateRollbackUsesCanonicalExePath(t *t
+ 	exePath := filepath.Join(dir, "sub2api")
+ 	require.NoError(t, os.WriteFile(exePath, validExeBytes, 0o755))
+ 
+-	archiveName := fmt.Sprintf("sub2api_0.2.0_%s_%s.zip", runtime.GOOS, runtime.GOARCH)
+-	archiveBytes := buildZipWithBinary(t, "sub2api", validExeBytes)
++	archiveName := fmt.Sprintf("sub2api_0.2.0-p1_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
++	archiveBytes := buildTarGzWithBinary(t, "sub2api", validExeBytes)
+ 
+ 	gh := &downloadableGitHubClientStub{
+ 		archiveBytes: archiveBytes,
+ 		archiveName:  archiveName,
+ 		updateServiceGitHubClientStub: updateServiceGitHubClientStub{
+ 			release: &GitHubRelease{
+-				TagName: "v0.2.0",
++				TagName: "v0.2.0-p1",
+ 				Assets: []GitHubAsset{
+-					{Name: archiveName, BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/" + archiveName},
+-					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Wei-Shaw/sub2api/releases/download/v0.2.0/checksums.txt"},
++					{Name: archiveName, BrowserDownloadURL: "https://github.com/Yibael/sub2api-patched/releases/download/v0.2.0-p1/" + archiveName},
++					{Name: "checksums.txt", BrowserDownloadURL: "https://github.com/Yibael/sub2api-patched/releases/download/v0.2.0-p1/checksums.txt"},
+ 				},
+ 			},
+ 		},
+ 	}
+ 
+-	svc := NewUpdateService(&updateServiceCacheStub{}, gh, "0.1.0", "release")
++	svc := NewUpdateService(&updateServiceCacheStub{}, gh, "0.1.0-p1", "release")
+ 	svc.executablePathFn = func() (string, error) { return exePath, nil }
+ 	svc.verifyBinaryFn = func(_ context.Context, path string) error {
+ 		// Verify real platform header check passes on extracted binary.
+@@ -360,3 +360,62 @@ func TestUpdateServicePerformUpdateAndImmediateRollbackUsesCanonicalExePath(t *t
+ 	_, err = os.Stat(exePath + ".backup")
+ 	require.True(t, os.IsNotExist(err))
+ }
++
++func TestPatchedVersionAndRollback(t *testing.T) {
++	require.Less(t, compareVersions("0.2.32-p2", "0.2.32-p10"), 0)
++	require.Greater(t, compareVersions("0.2.33-p1", "0.2.32-p99"), 0)
++	require.Less(t, compareVersions("0.2.32", "0.2.32-p1"), 0)
++	svc := newRollbackTestService("0.2.32-p10", []*GitHubRelease{
++		{TagName: "v0.2.32-p2"}, {TagName: "v0.2.32-p9"},
++		{TagName: "v0.2.32"}, {TagName: "v0.2.32-p0"}, {TagName: "v0.2.32-p3-dev"},
++	})
++	versions, err := svc.ListRollbackVersions(context.Background())
++	require.NoError(t, err)
++	require.Len(t, versions, 2)
++	require.Equal(t, "0.2.32-p9", versions[0].Version)
++	require.Equal(t, "0.2.32-p2", versions[1].Version)
++}
++
++func TestPatchedUpdateRequiresPinnedAssets(t *testing.T) {
++	const version = "0.2.32-p2"
++	const base = "https://github.com/Yibael/sub2api-patched/releases/download/v0.2.32-p2/"
++	name := fmt.Sprintf("sub2api_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
++	archive := Asset{Name: name, DownloadURL: base + name}
++	sum := Asset{Name: "checksums.txt", DownloadURL: base + "checksums.txt"}
++	svc := newRollbackTestService("0.2.32-p1", nil)
++	for _, assets := range [][]Asset{
++		{archive}, {archive, sum, sum},
++		{archive, {Name: sum.Name, DownloadURL: "https://github.com/other/project/checksums.txt"}},
++		{{Name: name, DownloadURL: base + "../v0.2.32-p3/" + name}, sum},
++	} {
++		require.Error(t, svc.applyReleaseAssets(context.Background(), version, assets))
++	}
++}
++
++func TestPatchedUpdateRejectsChecksumMismatch(t *testing.T) {
++	dir := t.TempDir()
++	exe := filepath.Join(dir, "sub2api")
++	require.NoError(t, os.WriteFile(exe, []byte("original"), 0755))
++	const base = "https://github.com/Yibael/sub2api-patched/releases/download/v0.2.32-p2/"
++	name := fmt.Sprintf("sub2api_0.2.32-p2_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
++	client := &badChecksumClient{}
++	client.release = &GitHubRelease{TagName: "v0.2.32-p2", Assets: []GitHubAsset{
++		{Name: name, BrowserDownloadURL: base + name},
++		{Name: "checksums.txt", BrowserDownloadURL: base + "checksums.txt"},
++	}}
++	client.archiveName = name
++	client.archiveBytes = []byte("tampered")
++	svc := NewUpdateService(&updateServiceCacheStub{}, client, "0.2.32-p1", "release")
++	svc.executablePathFn = func() (string, error) { return exe, nil }
++	err := svc.PerformUpdate(context.Background())
++	require.ErrorContains(t, err, "checksum mismatch")
++	data, err := os.ReadFile(exe)
++	require.NoError(t, err)
++	require.Equal(t, "original", string(data))
++}
++
++type badChecksumClient struct{ downloadableGitHubClientStub }
++
++func (c *badChecksumClient) FetchChecksumFile(context.Context, string) ([]byte, error) {
++	return fmt.Appendf(nil, "%064d  %s\n", 0, c.archiveName), nil
++}
+diff --git a/frontend/src/components/common/VersionBadge.vue b/frontend/src/components/common/VersionBadge.vue
+index 3437ea9..fbf6d25 100644
+--- a/frontend/src/components/common/VersionBadge.vue
++++ b/frontend/src/components/common/VersionBadge.vue
+@@ -514,56 +514,9 @@
+                           </span>
+                         </button>
+ 
+-                        <!-- Selected version: manual command (per deploy method) + confirm -->
++                        <!-- Patched rollback uses signed-in admin API, never the upstream installer -->
+                         <transition name="rollback">
+                           <div v-if="selectedRollbackVersion" class="space-y-2">
+-                            <p class="px-0.5 text-[11px] text-gray-400 dark:text-dark-500">
+-                              {{ t('version.manualRollbackCommand') }}
+-                            </p>
+-
+-                            <!-- Terminal-style block with deploy-method tabs -->
+-                            <div
+-                              class="overflow-hidden rounded-lg border border-gray-200 dark:border-dark-600"
+-                            >
+-                              <div
+-                                class="flex items-center justify-between border-b border-gray-200 bg-gray-100 px-2 py-1.5 dark:border-dark-600 dark:bg-dark-700"
+-                              >
+-                                <div
+-                                  class="flex items-center gap-0.5 rounded-md bg-gray-200/70 p-0.5 dark:bg-dark-600/70"
+-                                >
+-                                  <button
+-                                    v-for="tab in manualTabs"
+-                                    :key="tab.key"
+-                                    @click="manualTab = tab.key"
+-                                    class="rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+-                                    :class="
+-                                      manualTab === tab.key
+-                                        ? 'bg-white text-gray-700 shadow-sm dark:bg-dark-800 dark:text-dark-100'
+-                                        : 'text-gray-400 hover:text-gray-600 dark:text-dark-400 dark:hover:text-dark-200'
+-                                    "
+-                                  >
+-                                    {{ tab.label }}
+-                                  </button>
+-                                </div>
+-                                <button
+-                                  @click="copyToClipboard(activeManualCommand)"
+-                                  class="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-gray-400 transition-colors hover:bg-gray-200 hover:text-gray-600 dark:text-dark-400 dark:hover:bg-dark-600 dark:hover:text-dark-200"
+-                                >
+-                                  <Icon
+-                                    :name="copied ? 'check' : 'copy'"
+-                                    size="xs"
+-                                    :stroke-width="2"
+-                                    :class="copied ? 'text-green-500' : ''"
+-                                  />
+-                                  {{ copied ? t('version.copied') : t('version.copyCommand') }}
+-                                </button>
+-                              </div>
+-                              <code
+-                                class="block select-all whitespace-pre-wrap break-all bg-gray-50 p-2.5 font-mono text-[10px] leading-relaxed text-gray-600 dark:bg-dark-900 dark:text-dark-300"
+-                                >{{ activeManualCommand }}</code
+-                              >
+-                            </div>
+-
+                             <p
+                               class="flex items-start gap-1.5 px-0.5 text-[11px] leading-4 text-amber-600 dark:text-amber-400"
+                             >
+@@ -649,13 +602,8 @@ import {
+   rollback as rollbackAPI,
+   type RollbackVersionInfo
+ } from '@/api/admin/system'
+-import { useClipboard } from '@/composables/useClipboard'
+ import Icon from '@/components/icons/Icon.vue'
+ 
+-const GITHUB_REPO = 'Wei-Shaw/sub2api'
+-// Docker Hub image published by CI (tags carry no "v" prefix, e.g. weishaw/sub2api:0.1.146)
+-const DOCKER_IMAGE = 'weishaw/sub2api'
+-
+ const { t } = useI18n()
+ 
+ const props = defineProps<{
+@@ -697,38 +645,6 @@ const selectedRollbackVersion = ref('')
+ const rollingBack = ref(false)
+ const rollbackError = ref('')
+ 
+-const { copied, copyToClipboard } = useClipboard()
+-
+-// Manual rollback methods differ by deployment: script installs use install.sh,
+-// docker deployments pin the image tag instead
+-const manualTab = ref<'script' | 'docker'>('script')
+-
+-const manualTabs = computed(() => [
+-  { key: 'script' as const, label: t('version.deployScript') },
+-  { key: 'docker' as const, label: t('version.deployDocker') }
+-])
+-
+-const scriptRollbackCommand = computed(() => {
+-  if (!selectedRollbackVersion.value) return ''
+-  const tag = `v${selectedRollbackVersion.value}`
+-  return `curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/${tag}/deploy/install.sh | sudo bash -s -- rollback ${tag}`
+-})
+-
+-const dockerRollbackCommand = computed(() => {
+-  if (!selectedRollbackVersion.value) return ''
+-  return [
+-    `# ${t('version.dockerEditCompose')}`,
+-    `image: ${DOCKER_IMAGE}:${selectedRollbackVersion.value}`,
+-    '',
+-    `# ${t('version.dockerRecreate')}`,
+-    'docker compose up -d'
+-  ].join('\n')
+-})
+-
+-const activeManualCommand = computed(() =>
+-  manualTab.value === 'docker' ? dockerRollbackCommand.value : scriptRollbackCommand.value
+-)
+-
+ // Only show update check for release builds (binary/docker deployment)
+ const isReleaseBuild = computed(() => buildType.value === 'release')
+ 
+@@ -780,7 +696,6 @@ function resetRollbackState() {
+   rollbackVersionsError.value = ''
+   selectedRollbackVersion.value = ''
+   rollbackError.value = ''
+-  manualTab.value = 'script'
+ }
+ 
+ async function toggleRollbackPanel() {

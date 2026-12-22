@@ -1,0 +1,10 @@
+# Merge with your existing Compose file; this is not a standalone deployment.
+services:
+  sub2api:
+    image: ghcr.io/yibael/sub2api:${PATCHED_IMAGE_VERSION:?pin a tested patched image}
+    environment:
+      SUB2API_PATCHED_MODE: ${SUB2API_PATCHED_MODE:-persistent}
+    volumes:
+      - patched-bin:/app/bin
+volumes:
+  patched-bin:

@@ -1,0 +1,2 @@
+# Unified diff context lines start with a required space, even before tabs or EOL.
+patches/*.patch -whitespace
